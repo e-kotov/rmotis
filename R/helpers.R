@@ -549,7 +549,26 @@ To fix this, reconfigure your local server with higher limits:
 #' @param time POSIXct or character
 #' @return Character vector in format %Y-%m-%dT%H:%M:%SZ
 #' @noRd
+# R's default character conversion can parse just the date of an ISO timestamp.
+.is_zoned_iso_time <- function(time) {
+  !is.na(time) & grepl(
+    "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]+)?)?(Z|[+-][0-9]{2}:?[0-9]{2})$",
+    time
+  )
+}
+
 .format_time_utc <- function(time) {
+  if (is.character(time) && any(zoned <- .is_zoned_iso_time(time))) {
+    values <- sub("Z$", "+0000", time[zoned])
+    values <- sub("([+-][0-9]{2}):([0-9]{2})$", "\\1\\2", values)
+    values <- sub("(T[0-9]{2}:[0-9]{2})([+-])", "\\1:00\\2", values)
+    parsed <- as.POSIXct(values, format = "%Y-%m-%dT%H:%M:%OS%z", tz = "UTC")
+    if (anyNA(parsed)) stop("Invalid ISO 8601 date-time.", call. = FALSE)
+    utc <- as.POSIXct(rep(NA_real_, length(time)), origin = "1970-01-01", tz = "UTC")
+    utc[zoned] <- parsed
+    if (any(!zoned)) utc[!zoned] <- as.POSIXct(time[!zoned])
+    time <- utc
+  }
   fmt <- format(as.POSIXct(time), "%Y-%m-%dT%H:%M:%S", tz = "UTC")
   paste0(fmt, "Z")
 }

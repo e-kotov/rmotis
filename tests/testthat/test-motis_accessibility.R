@@ -100,3 +100,11 @@ test_that("journeys flatten to one row per leg", {
   empty <- rmotis:::.acc_parse_journeys(list(journeys = list()), "a", "b")
   expect_equal(nrow(empty), 0L)
 })
+
+
+test_that("the shared UTC formatter preserves ISO departure times", {
+  expect_equal(rmotis:::.format_time_utc(c("2026-11-26T06:00:00Z",
+    "2026-11-26T08:00:00+02:00", "2026-11-25T23:30-0730")),
+    c("2026-11-26T06:00:00Z", "2026-11-26T06:00:00Z", "2026-11-26T07:00:00Z"))
+  expect_equal(rmotis:::.format_time_utc(as.Date("2026-11-26")), "2026-11-26T00:00:00Z")
+})

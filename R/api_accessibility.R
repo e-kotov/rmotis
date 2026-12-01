@@ -56,8 +56,7 @@
 # `as.POSIXct()` would silently drop the time of day of such a string).
 .acc_time <- function(time) {
   if (is.character(time)) {
-    iso <- "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]+)?)?(Z|[+-][0-9]{2}:?[0-9]{2})$"
-    if (length(time) == 1L && grepl(iso, time)) return(time)
+    if (length(time) == 1L && .is_zoned_iso_time(time)) return(time)
     stop("`time` must be POSIXct or an ISO 8601 date-time with Z or an offset, ",
          "e.g. \"2026-11-26T06:00:00Z\".", call. = FALSE)
   }
