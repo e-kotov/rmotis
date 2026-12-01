@@ -260,47 +260,39 @@ print.motis_destination_set <- function(x, ...) {
 
 .acc_parse_journeys <- function(value, origin_ids, dest_ids) {
   js <- value$journeys
-  if (length(js) == 0L) {
-    return(data.frame(from_id = character(), to_id = character(),
-                      departure = as.POSIXct(character(), tz = "UTC"),
-                      travel_time = integer(), transfers = integer(),
-                      leg = integer(), type = character(),
-                      from_stop_id = character(), to_stop_id = character(),
-                      leg_departure = as.POSIXct(character(), tz = "UTC"),
-                      leg_arrival = as.POSIXct(character(), tz = "UTC"),
-                      minutes = integer(), trip_id = character(),
-                      route = character(), stringsAsFactors = FALSE))
-  }
-  chr <- function(x) if (is.null(x)) NA_character_ else as.character(x)
-  num <- function(x) if (is.null(x)) NA_real_ else as.numeric(x)
-  rows <- lapply(js, function(j) {
-    legs <- j$legs
-    if (is.data.frame(legs)) legs <- split(legs, seq_len(nrow(legs)))
-    lr <- lapply(seq_along(legs), function(i) {
-      l <- as.list(legs[[i]])
-      stop_id <- function(s) if (is.null(s) || (length(s) == 1L && is.na(s))) NA_character_ else chr(s$id)
-      from <- l$from %||% l$at
-      to <- l$to %||% l$at
-      if (identical(l$type, "egress")) to <- NULL
-      data.frame(leg = i, type = chr(l$type),
-                 from_stop_id = stop_id(from), to_stop_id = stop_id(to),
-                 leg_departure = num(l$departure), leg_arrival = num(l$arrival),
-                 minutes = num(l$minutes), trip_id = chr(l$tripId),
-                 route = chr(l$route), stringsAsFactors = FALSE)
-    })
-    lr <- do.call(rbind, lr)
-    cbind(data.frame(from_id = origin_ids[j$origin + 1L],
-                     to_id = dest_ids[j$destination + 1L],
-                     departure = j$departure, travel_time = j$travelTime,
-                     transfers = if (is.null(j$transfers)) NA_integer_ else as.integer(j$transfers),
-                     stringsAsFactors = FALSE), lr)
-  })
-  df <- dplyr::bind_rows(rows)
   to_time <- function(m) as.POSIXct(m * 60, origin = "1970-01-01", tz = "UTC")
-  df$departure <- to_time(df$departure)
-  df$leg_departure <- to_time(df$leg_departure)
-  df$leg_arrival <- to_time(df$leg_arrival)
-  df
+  n_legs <- vapply(js, function(j) length(j$legs), integer(1))
+  legs <- unlist(lapply(js, function(j) j$legs), recursive = FALSE)
+  jx <- rep(seq_along(js), n_legs)
+  jnum <- function(key) vapply(js, function(j) {
+    v <- j[[key]]
+    if (is.null(v)) NA_real_ else as.numeric(v)
+  }, numeric(1))[jx]
+  lchr <- function(f) vapply(legs, function(l) {
+    v <- f(l)
+    if (is.null(v)) NA_character_ else as.character(v)
+  }, character(1))
+  lnum <- function(key) vapply(legs, function(l) {
+    v <- l[[key]]
+    if (is.null(v)) NA_real_ else as.numeric(v)
+  }, numeric(1))
+  type <- lchr(function(l) l$type)
+  data.frame(
+    from_id = origin_ids[jnum("origin") + 1],
+    to_id = dest_ids[jnum("destination") + 1],
+    departure = to_time(jnum("departure")),
+    travel_time = as.integer(jnum("travelTime")),
+    transfers = as.integer(jnum("transfers")),
+    leg = unlist(lapply(n_legs, seq_len), use.names = FALSE),
+    type = type,
+    from_stop_id = lchr(function(l) (l$from %||% l$at)$id),
+    to_stop_id = lchr(function(l) if (identical(l$type, "egress")) NULL else (l$to %||% l$at)$id),
+    leg_departure = to_time(lnum("departure")),
+    leg_arrival = to_time(lnum("arrival")),
+    minutes = as.integer(lnum("minutes")),
+    trip_id = lchr(function(l) l$tripId),
+    route = lchr(function(l) l$route),
+    stringsAsFactors = FALSE)
 }
 
 #' Many-origin accessibility, travel times and journeys with MOTIS
