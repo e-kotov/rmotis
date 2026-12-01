@@ -211,12 +211,12 @@ test_that("motis_one_to_many_intermodal spatial filter works", {
     body_data <- req$body$data
     # Should only have 1 destination (Esch)
     expect_length(body_data$many, 1)
-    expect_match(body_data$many[[1]], "49.4938;5.9814")
+    expect_match(body_data$many[[1]], "49.4938,5.9814")
     mock_resp
   }
   
   testthat::with_mocked_bindings(
-    req_perform = mock_perform,
+    req_perform_parallel = function(requests, ...) lapply(requests, mock_perform),
     code = {
       res <- motis_one_to_many_intermodal(
         one, many,
