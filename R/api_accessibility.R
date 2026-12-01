@@ -367,10 +367,9 @@ print.motis_destination_set <- function(x, ...) {
 #' @param max_active Concurrent requests.
 #' @param progress Show a progress bar.
 #' @param .server Server URL (defaults to the set's server).
-#' @param journey_tree Optional method for journeys. `"scan"` preserves the
-#'   batch tool's choice of legs on ties. `"native"` records legs during the
-#'   Nigiri search. A tied route can use other legs with the same travel time
-#'   and transfer count. The server uses its default when this is NULL.
+#' @param journey_tree Optional method for journeys. `"native"` records the
+#'   boarding stop and vehicle during the Nigiri search. `"scan"` reconstructs
+#'   the legs in a second pass. NULL uses the server default.
 #' @param journey_file Optional file path for the journeys product. Write one
 #'   lossless binary file in a single request. The server's per-request limits
 #'   apply. Origin and destination indices follow the input order, starting at
