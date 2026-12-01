@@ -75,3 +75,28 @@ test_that("missing origins are rejected", {
   raw <- stream_bytes(1L, 29927820, list(list(origin = 0L, tt = 1, tr = 0, via = 1L)))
   expect_error(rmotis:::.acc_decode_matrix(raw, c("a", "b"), "x", FALSE), "fewer origins")
 })
+
+test_that("journeys flatten to one row per leg", {
+  stop <- function(i) list(index = i, id = paste0("s", i), name = "n")
+  v <- list(journeys = list(
+    list(origin = 0, destination = 1, departure = 29927820, travelTime = 5, transfers = NULL,
+         legs = list(list(type = "direct", minutes = 5))),
+    list(origin = 1, destination = 0, departure = 29927820, travelTime = 20, transfers = 0,
+         legs = list(list(type = "access", to = stop(3), arrival = 29927822, minutes = 2),
+                     list(type = "ride", from = stop(3), to = stop(4), departure = 29927825,
+                          arrival = 29927835, tripId = "t1", route = "R1"),
+                     list(type = "transfer", at = stop(4), minutes = 2),
+                     list(type = "egress", from = stop(4), minutes = 3)))))
+  j <- rmotis:::.acc_parse_journeys(v, c("o1", "o2"), c("d1", "d2"))
+  expect_equal(nrow(j), 5L)
+  expect_equal(j$from_id, c("o1", rep("o2", 4)))
+  expect_equal(j$leg, c(1L, 1:4))
+  expect_equal(j$type, c("direct", "access", "ride", "transfer", "egress"))
+  expect_equal(j$from_stop_id, c(NA, NA, "s3", "s4", "s4"))
+  expect_equal(j$to_stop_id, c(NA, "s3", "s4", "s4", NA))
+  expect_equal(j$transfers, c(NA, 0L, 0L, 0L, 0L))
+  expect_equal(j$trip_id[3], "t1")
+  expect_equal(as.numeric(j$leg_arrival[3]), 29927835 * 60)
+  empty <- rmotis:::.acc_parse_journeys(list(journeys = list()), "a", "b")
+  expect_equal(nrow(empty), 0L)
+})
