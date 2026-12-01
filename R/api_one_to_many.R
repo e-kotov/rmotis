@@ -528,6 +528,14 @@ motis_one_to_many_read_batch <- function(
       many_ids <- meta_split[[i]][-1L]
       n_many <- length(many_ids)
 
+      # The intermodal endpoint returns an object containing two parallel arrays.
+      # Keep their list structure, including empty destinations and one-element sets.
+      if (startsWith(trimws(resp_lines[i], which = "left"), "{")) {
+        parsed <- RcppSimdJson::fparse(resp_lines[i], max_simplify_lvl = "list")
+        line_results[[i]] <- .parse_otm_response(parsed, one_id, many_ids, FALSE)
+        next
+      }
+
       parsed <- tryCatch(
         RcppSimdJson::fparse(resp_lines[i]),
         error = function(e) NULL
@@ -1496,42 +1504,9 @@ motis_one_to_many_read_batch <- function(
            ))
         }
         
-        # Parse Response
-        # Replicate logic from .parse_otm_response to avoid dependency on internal function
         parsed <- httr2::resp_body_json(resp)
-        
-        n_dests_filtered <- length(filtered_many_ids)
-        durations <- rep(NA_real_, n_dests_filtered)
-        distances <- rep(NA_real_, n_dests_filtered) 
-        has_distance <- FALSE
-        
-        if (is.list(parsed) && length(parsed) > 0) {
-          for (k in seq_along(parsed)) {
-            route <- parsed[[k]]
-            if (!is.null(route$duration)) durations[k] <- as.numeric(route$duration)
-            if (!is.null(route$distance)) {
-              distances[k] <- as.numeric(route$distance)
-              has_distance <- TRUE
-            }
-          }
-        }
-        
-        res <- data.frame(
-          from_id = rep(one_id, n_dests_filtered),
-          to_id = filtered_many_ids,
-          duration_s = durations,
-          stringsAsFactors = FALSE
-        )
-        if (has_distance) res$distance_m <- distances
-        
-        if (arrive_by) {
-          names(res)[names(res) == "from_id"] <- ".tmp_from"
-          names(res)[names(res) == "to_id"] <- "from_id"
-          names(res)[names(res) == ".tmp_from"] <- "to_id"
-        }
-        
-        return(res)
-        
+        args$parse_response(parsed, one_id, filtered_many_ids, arrive_by)
+
       }, error = function(e) {
          # If any error occurs within the worker, return NULL
          # This allows the main process to filter out failed tasks
@@ -1572,6 +1547,7 @@ motis_one_to_many_read_batch <- function(
        max = max, maxMatchingDistance = maxMatchingDistance,
        withDistance = withDistance,
        dot_params = dot_params, .server = .server,
+       parse_response = .parse_otm_response,
        api_endpoint = api_endpoint,
        duration_key = duration_key
     )
@@ -1718,10 +1694,46 @@ motis_one_to_many_read_batch <- function(
   dplyr::bind_rows(results_list)
 }
 
+# Choose the fastest available alternative independently for each destination.
+# On a tie, prefer the direct route, which can carry a measured distance.
+.intermodal_fastest_routes <- function(response, n) {
+  fields <- c("street_durations", "transit_durations")
+  if (!all(fields %in% names(response)) ||
+      !all(vapply(response[fields], is.list, logical(1))) ||
+      any(lengths(response[fields]) != n)) {
+    stop("Intermodal response needs one street and one transit entry per destination.",
+         call. = FALSE)
+  }
+
+  valid_duration <- function(route) {
+    value <- route[["duration"]]
+    if (!is.numeric(value) || length(value) != 1L || !is.finite(value) || value < 0) {
+      stop("Invalid duration in intermodal response.", call. = FALSE)
+    }
+    value
+  }
+
+  Map(function(street, transit) {
+    best <- street
+    fastest <- if (is.null(street[["duration"]])) Inf else valid_duration(street)
+    for (alternative in transit) {
+      duration <- valid_duration(alternative)
+      if (duration < fastest) {
+        fastest <- duration
+        best <- alternative
+      }
+    }
+    best
+  }, response[["street_durations"]], response[["transit_durations"]])
+}
+
 #' Parse one-to-many response JSON
 #' @noRd
 .parse_otm_response <- function(response_body, origin_id, dest_ids, arrive_by) {
   n_dests <- length(dest_ids)
+  if (any(c("street_durations", "transit_durations") %in% names(response_body))) {
+    response_body <- .intermodal_fastest_routes(response_body, n_dests)
+  }
   durations <- rep(NA_real_, n_dests)
   distances <- NULL
   has_distance <- FALSE

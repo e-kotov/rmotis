@@ -234,3 +234,41 @@ test_that("motis_one_to_many_intermodal spatial filter works", {
     .package = "httr2"
   )
 })
+
+test_that("nested intermodal results select a whole fastest route per destination", {
+  json <- paste0('{"street_durations":[{},{"duration":976,"distance":520},',
+                 '{"duration":0,"distance":0},{},{"duration":30,"distance":90}],',
+                 '"transit_durations":[[{"duration":2400},{"duration":2160}],',
+                 '[{"duration":960}],[{"duration":0}],[],[]]}')
+  response <- httr2::response(status_code = 200,
+      headers = list("Content-Type" = "application/json"), body = charToRaw(json))
+  ids <- letters[1:5]
+  one <- data.frame(id = "origin", lat = 59.44, lon = 24.74)
+  many <- data.frame(id = ids, lat = 59.42, lon = 24.79)
+  got <- testthat::with_mocked_bindings(
+    motis_one_to_many_intermodal(one, many, parallel = FALSE, .server = "http://motis.fake"),
+    req_perform = function(...) response, .package = "httr2")
+  expect_equal(got$duration_s, c(2160, 960, 0, NA, 30))
+  expect_equal(got$distance_m, c(NA, NA, 0, NA, 90))
+  expect_identical(got$to_id, ids)
+
+  resp <- tempfile()
+  meta <- tempfile()
+  on.exit(unlink(c(resp, meta)))
+  writeLines(json, resp)
+  writeLines(paste(c("origin", ids), collapse = "\t"), meta)
+  batch <- motis_one_to_many_read_batch(resp, meta, arrive_by = TRUE)
+  expect_identical(batch$from_id, ids)
+  expect_identical(batch$duration_s, got$duration_s)
+  expect_identical(batch$distance_m, got$distance_m)
+})
+
+test_that("incomplete intermodal arrays and invalid times fail", {
+  expect_error(.parse_otm_response(list(street_durations = list(list())), "o", "d", FALSE),
+               "per destination")
+  expect_error(.parse_otm_response(
+    list(street_durations = list(list()), transit_durations = list()), "o", "d", FALSE),
+    "per destination")
+  expect_error(.parse_otm_response(list(street_durations = list(list()),
+    transit_durations = list(list(list(duration = -1)))), "o", "d", FALSE), "Invalid duration")
+})
