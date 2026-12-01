@@ -31,7 +31,8 @@ motis_accessibility(
   max_active = 4L,
   progress = FALSE,
   .server = NULL,
-  journey_file = NULL
+  journey_file = NULL,
+  journey_tree = NULL
 )
 
 motis_travel_time_matrix(origins, destinations, time = Sys.time(), ...)
@@ -90,6 +91,11 @@ destination).}
 \item{progress}{Show a progress bar.}
 
 \item{.server}{Server URL (defaults to the set's server).}
+
+\item{journey_tree}{Optional method for journeys. \code{"scan"} preserves the
+batch tool's choice of legs on ties. \code{"native"} records legs during the
+Nigiri search. A tied route can use other legs with the same travel time
+and transfer count. The server uses its default when this is NULL.}
 
 \item{journey_file}{Optional file path for the journeys product. Write one
 lossless binary file in a single request. The server's per-request limits

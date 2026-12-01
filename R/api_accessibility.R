@@ -376,6 +376,10 @@ print.motis_destination_set <- function(x, ...) {
 #' @param max_active Concurrent requests.
 #' @param progress Show a progress bar.
 #' @param .server Server URL (defaults to the set's server).
+#' @param journey_tree Optional method for journeys. `"scan"` preserves the
+#'   batch tool's choice of legs on ties. `"native"` records legs during the
+#'   Nigiri search. A tied route can use other legs with the same travel time
+#'   and transfer count. The server uses its default when this is NULL.
 #' @param journey_file Optional file path for the journeys product. Write one
 #'   lossless binary file in a single request. The server's per-request limits
 #'   apply. Origin and destination indices follow the input order, starting at
@@ -407,9 +411,14 @@ motis_accessibility <- function(origins,
                                 max_active = 4L,
                                 progress = FALSE,
                                 .server = NULL,
-                                journey_file = NULL) {
+                                journey_file = NULL,
+                                journey_tree = NULL) {
   product <- match.arg(product)
   download <- !is.null(journey_file)
+  if (!is.null(journey_tree)) {
+    if (product != "journeys") stop("journey_tree requires the journeys product.", call. = FALSE)
+    journey_tree <- match.arg(journey_tree, c("scan", "native"))
+  }
   if (download && (product != "journeys" || !is.character(journey_file) ||
                    length(journey_file) != 1L || is.na(journey_file) || !nzchar(journey_file))) {
     stop("journey_file requires the journeys product and one file path.", call. = FALSE)
@@ -435,6 +444,7 @@ motis_accessibility <- function(origins,
                egressRounds = egress_rounds,
                product = product,
                format = format)
+  if (!is.null(journey_tree)) base$journeyTree <- journey_tree
   if (!is.null(max_direct_time)) base$maxDirectTime <- as.integer(max_direct_time)
   if (product == "matrix") {
     base$withTransfers <- isTRUE(with_transfers)
