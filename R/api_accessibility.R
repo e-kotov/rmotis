@@ -1,0 +1,442 @@
+# Accessibility against a prepared destination set (experimental MOTIS fork
+# endpoints /api/experimental/destination-sets and
+# /api/experimental/accessibility). The requests are built with httr2 directly;
+# the generated motis.client does not know these endpoints.
+
+.acc_server <- function(.server = NULL) {
+  url <- .server %||% .get_server_url() %||% "http://localhost:8080"
+  sub("/+$", "", url)
+}
+
+.acc_points <- function(x, id_col) {
+  coords <- .extract_coords(x)
+  ids <- .get_ids(x, id_col)
+  if (nrow(coords) == 0L) stop("No points given.", call. = FALSE)
+  if (anyNA(coords)) stop("Coordinates must not be missing.", call. = FALSE)
+  list(lat = unname(as.numeric(coords[, "lat"])),
+       lon = unname(as.numeric(coords[, "lon"])),
+       id = ids)
+}
+
+.acc_request <- function(server, path, body = NULL, timeout = 300) {
+  req <- httr2::request(paste0(server, path))
+  req <- httr2::req_timeout(req, timeout)
+  req <- httr2::req_error(req, is_error = function(resp) FALSE)
+  # Overload (429) is transient: retry after the server's Retry-After.
+  req <- httr2::req_retry(req, max_tries = 20,
+                          is_transient = function(resp) httr2::resp_status(resp) == 429L)
+  if (!is.null(body)) {
+    req <- httr2::req_body_json(req, body, auto_unbox = TRUE, digits = NA,
+                                null = "null")
+  }
+  req
+}
+
+.acc_stop_for_status <- function(resp, what) {
+  status <- httr2::resp_status(resp)
+  if (status == 200L) return(invisible(resp))
+  msg <- tryCatch(httr2::resp_body_json(resp)$error,
+                  error = function(e) httr2::resp_body_string(resp))
+  stop(sprintf("MOTIS %s failed (HTTP %d): %s", what, status, msg %||% ""),
+       call. = FALSE)
+}
+
+.acc_opportunities <- function(opportunities, n) {
+  if (is.null(opportunities)) return(NULL)
+  if (is.numeric(opportunities)) opportunities <- list(opportunities = opportunities)
+  if (is.data.frame(opportunities)) opportunities <- as.list(opportunities)
+  if (!is.list(opportunities) || is.null(names(opportunities)) ||
+      any(names(opportunities) == "")) {
+    stop("`opportunities` must be a named list or data frame of numeric columns.",
+         call. = FALSE)
+  }
+  lapply(names(opportunities), function(nm) {
+    v <- as.numeric(opportunities[[nm]])
+    if (length(v) != n) {
+      stop(sprintf("Opportunity '%s' has %d values for %d destinations.",
+                   nm, length(v), n), call. = FALSE)
+    }
+    list(name = nm, values = I(v))
+  })
+}
+
+#' Prepare an ordered destination set on a MOTIS server
+#'
+#' Sends the destinations once; the server computes and keeps their walking
+#' connections to public transport. Use the returned set with
+#' [motis_accessibility()] for any number of origins. The set's id is
+#' deterministic: identical destinations (same order), walking settings and
+#' weights always give the same id, so a set evicted from server memory or
+#' lost in a restart is re-created transparently.
+#'
+#' @param destinations Destinations: a data frame with `lat`/`lon` columns, an
+#'   `sf` point object, a coordinate matrix or `"lat,lon"` strings. The order
+#'   defines the destination index.
+#' @param id_col Column holding destination ids (default `"id"`; row numbers if
+#'   absent).
+#' @param opportunities Optional weights: a named list or data frame of numeric
+#'   columns, one value per destination (for `product = "accessibility"`).
+#' @param pedestrian_speed Walking speed in m/s for all walks of requests that
+#'   use this set.
+#' @param max_matching_distance Maximum distance in meters to match points to
+#'   the street network (capped by the server).
+#' @param max_post_transit_time Maximum egress walk in seconds (capped by the
+#'   server's `street_routing_max_prepost_transit_seconds`).
+#' @param .server Server URL; defaults to `getOption("rmotis.url")`.
+#' @return An object of class `motis_destination_set`.
+#' @export
+motis_accessibility_destinations <- function(destinations,
+                                             id_col = "id",
+                                             opportunities = NULL,
+                                             pedestrian_speed = 1.2,
+                                             max_matching_distance = 25,
+                                             max_post_transit_time = 900,
+                                             .server = NULL) {
+  p <- .acc_points(destinations, id_col)
+  set <- structure(list(
+    id = NA_character_,
+    ids = p$id,
+    lat = p$lat,
+    lon = p$lon,
+    opportunities = opportunities,
+    pedestrian_speed = pedestrian_speed,
+    max_matching_distance = max_matching_distance,
+    max_post_transit_time = max_post_transit_time,
+    server = .acc_server(.server),
+    info = NULL
+  ), class = "motis_destination_set")
+  .acc_prepare(set)
+}
+
+.acc_prepare <- function(set) {
+  body <- list(lat = I(set$lat), lon = I(set$lon),
+               pedestrianSpeed = set$pedestrian_speed,
+               maxMatchingDistance = set$max_matching_distance,
+               maxPostTransitTime = as.integer(set$max_post_transit_time))
+  opp <- .acc_opportunities(set$opportunities, length(set$lat))
+  if (!is.null(opp)) body$opportunities <- opp
+  resp <- httr2::req_perform(
+    .acc_request(set$server, "/api/experimental/destination-sets", body))
+  .acc_stop_for_status(resp, "destination set preparation")
+  set$info <- httr2::resp_body_json(resp)
+  set$id <- set$info$id
+  set
+}
+
+#' @export
+print.motis_destination_set <- function(x, ...) {
+  cat(sprintf("<motis_destination_set %s: %d destinations, %d egress stops, server %s>\n",
+              x$id, length(x$lat), as.integer(x$info$egressStops %||% NA),
+              x$server))
+  invisible(x)
+}
+
+.acc_decode_matrix <- function(raw, origin_ids, dest_ids, keep_unreachable) {
+  con <- rawConnection(raw, "rb")
+  on.exit(close(con))
+  magic <- rawToChar(readBin(con, "raw", 8L))
+  if (magic != "VRTTMATX") stop("Unexpected matrix response.", call. = FALSE)
+  h <- readBin(con, "integer", 6L, size = 4L, endian = "little")
+  version <- h[1]; n_dests <- h[3]; n_deps <- h[4]
+  if (version != 1L) stop("Unsupported matrix stream version.", call. = FALSE)
+  readBin(con, "integer", 1L, size = 2L, signed = FALSE, endian = "little")
+  flags <- readBin(con, "integer", 1L, size = 1L, signed = FALSE)
+  readBin(con, "raw", 21L)  # target, reserved
+  dep_words <- readBin(con, "integer", 2L * n_deps, size = 4L, endian = "little")
+  lo <- dep_words[c(TRUE, FALSE)]
+  lo <- ifelse(lo < 0, lo + 2^32, lo)
+  deps <- lo + dep_words[c(FALSE, TRUE)] * 2^32
+  with_tr <- bitwAnd(flags, 1L) != 0L
+  with_via <- bitwAnd(flags, 2L) != 0L
+  tt16 <- bitwAnd(flags, 4L) != 0L
+  cells <- n_deps * n_dests
+  unreachable <- if (tt16) 65535L else 255L
+  out <- vector("list", length(origin_ids))
+  for (k in seq_along(origin_ids)) {
+    o <- readBin(con, "integer", 1L, size = 4L, endian = "little")
+    if (length(o) == 0L) break
+    tt <- readBin(con, "integer", cells, size = if (tt16) 2L else 1L,
+                  signed = FALSE, endian = "little")
+    tr <- if (with_tr) readBin(con, "integer", cells, size = 1L, signed = FALSE)
+    via <- if (with_via) readBin(con, "integer", cells, size = 4L, endian = "little")
+    if (length(tt) != cells) stop("Truncated matrix response.", call. = FALSE)
+    keep <- if (keep_unreachable) rep(TRUE, cells) else tt != unreachable
+    idx <- which(keep) - 1L
+    d <- idx %% n_dests
+    di <- idx %/% n_dests
+    time <- tt[keep]
+    time[time == unreachable] <- NA_integer_
+    df <- data.frame(
+      from_id = rep(origin_ids[o + 1L], length(idx)),
+      to_id = dest_ids[d + 1L],
+      departure = as.POSIXct(deps[di + 1L] * 60, origin = "1970-01-01", tz = "UTC"),
+      travel_time = time,
+      stringsAsFactors = FALSE)
+    if (with_tr) {
+      code <- tr[keep]
+      df$transfers <- ifelse(code <= 14L, code, NA_integer_)
+      df$mode <- ifelse(code == 254L, "walk",
+                 ifelse(code == 253L, "walk_via_stop",
+                 ifelse(code == 255L, NA_character_, "transit")))
+    }
+    if (with_via) {
+      v <- via[keep]
+      v[v == -1L] <- NA_integer_
+      df$egress_stop <- v
+    }
+    out[[k]] <- df
+  }
+  if (length(readBin(con, "raw", 1L)) != 0L) {
+    stop("Trailing bytes in matrix response.", call. = FALSE)
+  }
+  dplyr::bind_rows(out)
+}
+
+.acc_decode_percentiles <- function(raw, origin_ids, dest_ids, keep_unreachable) {
+  con <- rawConnection(raw, "rb")
+  on.exit(close(con))
+  if (rawToChar(readBin(con, "raw", 8L)) != "VRR5TTM1") {
+    stop("Unexpected percentile response.", call. = FALSE)
+  }
+  h <- readBin(con, "integer", 4L, size = 4L, endian = "little")
+  n_dests <- h[2]; n_p <- h[3]
+  pct <- readBin(con, "double", n_p, size = 8L, endian = "little")
+  out <- vector("list", length(origin_ids))
+  for (k in seq_along(origin_ids)) {
+    o <- readBin(con, "integer", 1L, size = 4L, endian = "little")
+    if (length(o) == 0L) break
+    v <- readBin(con, "integer", n_dests * n_p, size = 2L, signed = FALSE,
+                 endian = "little")
+    keep <- if (keep_unreachable) rep(TRUE, length(v)) else v != 65535L
+    idx <- which(keep) - 1L
+    time <- v[keep]
+    time[time == 65535L] <- NA_integer_
+    out[[k]] <- data.frame(from_id = rep(origin_ids[o + 1L], length(idx)),
+                           to_id = dest_ids[idx %/% n_p + 1L],
+                           percentile = as.integer(pct[idx %% n_p + 1L]),
+                           travel_time = time,
+                           stringsAsFactors = FALSE)
+  }
+  dplyr::bind_rows(out)
+}
+
+.acc_parse_journeys <- function(value, origin_ids, dest_ids) {
+  js <- value$journeys
+  if (length(js) == 0L) {
+    return(data.frame(from_id = character(), to_id = character(),
+                      departure = as.POSIXct(character(), tz = "UTC"),
+                      travel_time = integer(), transfers = integer(),
+                      leg = integer(), type = character(),
+                      from_stop_id = character(), to_stop_id = character(),
+                      leg_departure = as.POSIXct(character(), tz = "UTC"),
+                      leg_arrival = as.POSIXct(character(), tz = "UTC"),
+                      minutes = integer(), trip_id = character(),
+                      route = character(), stringsAsFactors = FALSE))
+  }
+  chr <- function(x) if (is.null(x)) NA_character_ else as.character(x)
+  num <- function(x) if (is.null(x)) NA_real_ else as.numeric(x)
+  rows <- lapply(js, function(j) {
+    legs <- j$legs
+    if (is.data.frame(legs)) legs <- split(legs, seq_len(nrow(legs)))
+    lr <- lapply(seq_along(legs), function(i) {
+      l <- as.list(legs[[i]])
+      stop_id <- function(s) if (is.null(s) || (length(s) == 1L && is.na(s))) NA_character_ else chr(s$id)
+      from <- l$from %||% l$at
+      to <- l$to %||% l$at
+      if (identical(l$type, "egress")) to <- NULL
+      data.frame(leg = i, type = chr(l$type),
+                 from_stop_id = stop_id(from), to_stop_id = stop_id(to),
+                 leg_departure = num(l$departure), leg_arrival = num(l$arrival),
+                 minutes = num(l$minutes), trip_id = chr(l$tripId),
+                 route = chr(l$route), stringsAsFactors = FALSE)
+    })
+    lr <- do.call(rbind, lr)
+    cbind(data.frame(from_id = origin_ids[j$origin + 1L],
+                     to_id = dest_ids[j$destination + 1L],
+                     departure = j$departure, travel_time = j$travelTime,
+                     transfers = if (is.null(j$transfers)) NA_integer_ else as.integer(j$transfers),
+                     stringsAsFactors = FALSE), lr)
+  })
+  df <- dplyr::bind_rows(rows)
+  to_time <- function(m) as.POSIXct(m * 60, origin = "1970-01-01", tz = "UTC")
+  df$departure <- to_time(df$departure)
+  df$leg_departure <- to_time(df$leg_departure)
+  df$leg_arrival <- to_time(df$leg_arrival)
+  df
+}
+
+#' Many-origin accessibility, travel times and journeys with MOTIS
+#'
+#' Computes, for every origin, the fastest public transport or walking trip to
+#' every destination of a prepared set (see
+#' [motis_accessibility_destinations()]), with the same calculation as the
+#' offline `motis-accessibility route` tool. Origins are sent in batches; the
+#' batches run in parallel and each is answered by one server thread.
+#'
+#' Semantics: per destination the fastest of the direct walk and transit
+#' (arrival at a stop plus its egress walk). The cap `max_travel_time` is
+#' inclusive. Ties: the direct walk wins; between transit options fewer
+#' transfers win. Unreachable destinations are dropped (or `NA` with
+#' `keep_unreachable = TRUE`).
+#'
+#' @param origins Origins (same formats as destinations).
+#' @param destinations A `motis_destination_set`, or destinations to prepare.
+#' @param time First departure (POSIXct or ISO 8601 string).
+#' @param product `"accessibility"` (opportunities reached per cutoff),
+#'   `"matrix"` (travel time per departure), `"percentiles"` (r5r-style travel
+#'   time percentiles over the departures) or `"journeys"` (one itinerary per
+#'   reachable pair; one departure only).
+#' @param cutoffs Cutoffs in minutes for `"accessibility"`.
+#' @param percentiles Integer percentiles (1-100) over the departures.
+#' @param decay Decay function: `"step"`, `"linear:W"`, `"exponential"`,
+#'   `"fixed-exponential:K"` or `"logistic:SD"`.
+#' @param opportunities Optional weights replacing those of the set.
+#' @param departures,departure_step Number of departure minutes and the step
+#'   between them.
+#' @param range Use Range-RAPTOR over the departure window.
+#' @param max_travel_time Maximum travel time in minutes.
+#' @param max_transfers Maximum number of transfers (0-14).
+#' @param max_pre_transit_time Maximum access walk in seconds.
+#' @param max_direct_time Maximum direct walk in seconds (`0`: none; default
+#'   `max_pre_transit_time`).
+#' @param egress_rounds `"transit"` or `"all"` (also walk origin - stop -
+#'   destination).
+#' @param with_transfers,with_egress_stop Matrix extras.
+#' @param keep_unreachable Keep unreachable pairs as `NA` rows.
+#' @param origin_id_col Column with origin ids.
+#' @param batch_size Origins per request.
+#' @param max_active Concurrent requests.
+#' @param progress Show a progress bar.
+#' @param .server Server URL (defaults to the set's server).
+#' @return A data frame.
+#' @export
+motis_accessibility <- function(origins,
+                                destinations,
+                                time = Sys.time(),
+                                product = c("accessibility", "matrix",
+                                            "percentiles", "journeys"),
+                                cutoffs = c(15, 30, 45, 60),
+                                percentiles = 50L,
+                                decay = "step",
+                                opportunities = NULL,
+                                departures = 1L,
+                                departure_step = 1L,
+                                range = FALSE,
+                                max_travel_time = 60L,
+                                max_transfers = 14L,
+                                max_pre_transit_time = 900L,
+                                max_direct_time = NULL,
+                                egress_rounds = c("transit", "all"),
+                                with_transfers = FALSE,
+                                with_egress_stop = FALSE,
+                                keep_unreachable = FALSE,
+                                origin_id_col = "id",
+                                batch_size = 50L,
+                                max_active = 4L,
+                                progress = FALSE,
+                                .server = NULL) {
+  product <- match.arg(product)
+  egress_rounds <- match.arg(egress_rounds)
+  set <- destinations
+  if (!inherits(set, "motis_destination_set")) {
+    set <- motis_accessibility_destinations(destinations, .server = .server)
+  } else if (!is.null(.server)) {
+    set$server <- .acc_server(.server)
+  }
+  o <- .acc_points(origins, origin_id_col)
+  n <- length(o$lat)
+  batches <- split(seq_len(n), ceiling(seq_len(n) / batch_size))
+  format <- if (product %in% c("matrix", "percentiles")) "binary" else "json"
+  base <- list(time = .format_time_utc(time),
+               departures = as.integer(departures),
+               departureStep = as.integer(departure_step),
+               range = isTRUE(range),
+               maxTravelTime = as.integer(max_travel_time),
+               maxTransfers = as.integer(max_transfers),
+               maxPreTransitTime = as.integer(max_pre_transit_time),
+               egressRounds = egress_rounds,
+               product = product,
+               format = format)
+  if (!is.null(max_direct_time)) base$maxDirectTime <- as.integer(max_direct_time)
+  if (product == "matrix") {
+    base$withTransfers <- isTRUE(with_transfers)
+    base$withEgressStop <- isTRUE(with_egress_stop)
+  }
+  if (product %in% c("percentiles", "accessibility")) {
+    base$percentiles <- I(as.integer(percentiles))
+  }
+  if (product == "accessibility") {
+    base$cutoffs <- I(as.integer(cutoffs))
+    base$decay <- decay
+    opp <- .acc_opportunities(opportunities, length(set$lat))
+    if (!is.null(opp)) base$opportunities <- opp
+    if (is.null(opp) && is.null(set$opportunities)) {
+      stop("product = 'accessibility' needs opportunities (here or in the destination set).",
+           call. = FALSE)
+    }
+  }
+  make_reqs <- function(idx) {
+    lapply(batches[idx], function(b) {
+      body <- c(base, list(destinationSet = set$id, lat = I(o$lat[b]),
+                           lon = I(o$lon[b])))
+      .acc_request(set$server, "/api/experimental/accessibility", body)
+    })
+  }
+  perform <- function(idx) {
+    httr2::req_perform_parallel(make_reqs(idx), on_error = "continue",
+                                progress = progress, max_active = max_active)
+  }
+  resps <- perform(seq_along(batches))
+  status <- vapply(resps, function(r) {
+    if (inherits(r, "httr2_response")) httr2::resp_status(r) else NA_integer_
+  }, integer(1))
+  if (any(status == 404L, na.rm = TRUE)) {
+    # The set was evicted or the server restarted: prepare it again (same id)
+    # and repeat the affected batches once.
+    set <- .acc_prepare(set)
+    again <- which(status == 404L)
+    resps[again] <- perform(again)
+  }
+  results <- lapply(seq_along(batches), function(k) {
+    r <- resps[[k]]
+    if (!inherits(r, "httr2_response")) {
+      stop("MOTIS accessibility request failed: ", conditionMessage(r), call. = FALSE)
+    }
+    .acc_stop_for_status(r, "accessibility request")
+    ids <- o$id[batches[[k]]]
+    switch(product,
+      matrix = .acc_decode_matrix(httr2::resp_body_raw(r), ids, set$ids,
+                                  keep_unreachable),
+      percentiles = .acc_decode_percentiles(httr2::resp_body_raw(r), ids,
+                                            set$ids, keep_unreachable),
+      accessibility = {
+        v <- RcppSimdJson::fparse(httr2::resp_body_string(r))
+        rows <- v$rows
+        data.frame(from_id = ids[rows$origin + 1L],
+                   opportunity = rows$opportunity,
+                   percentile = rows$percentile,
+                   cutoff = rows$cutoff,
+                   accessibility = rows$accessibility,
+                   stringsAsFactors = FALSE)
+      },
+      journeys = .acc_parse_journeys(
+        RcppSimdJson::fparse(httr2::resp_body_string(r), max_simplify_lvl = "list"),
+        ids, set$ids))
+  })
+  out <- dplyr::bind_rows(results)
+  attr(out, "destination_set") <- set$id
+  out
+}
+
+#' @rdname motis_accessibility
+#' @param ... Passed to `motis_accessibility()`.
+#' @export
+motis_travel_time_matrix <- function(origins, destinations, time = Sys.time(), ...) {
+  motis_accessibility(origins, destinations, time = time, product = "matrix", ...)
+}
+
+#' @rdname motis_accessibility
+#' @export
+motis_journeys <- function(origins, destinations, time = Sys.time(), ...) {
+  motis_accessibility(origins, destinations, time = time, product = "journeys", ...)
+}
