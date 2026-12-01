@@ -1,0 +1,77 @@
+# Offline tests of the accessibility client helpers (no server needed).
+
+stream_bytes <- function(n_dests, deps, records, flags = 3L, cap = 60L) {
+  con <- rawConnection(raw(0), "wb")
+  on.exit(close(con))
+  writeBin(charToRaw("VRTTMATX"), con)
+  writeBin(c(1L, length(records), n_dests, length(deps), 0L, length(records)), con,
+           size = 4L, endian = "little")
+  writeBin(as.integer(cap), con, size = 2L, endian = "little")
+  writeBin(as.raw(c(flags, 0L)), con)
+  writeBin(raw(20), con)
+  for (d in deps) writeBin(c(as.integer(d), 0L), con,
+                           size = 4L, endian = "little")
+  for (r in records) {
+    writeBin(as.integer(r$origin), con, size = 4L, endian = "little")
+    writeBin(as.raw(r$tt), con)
+    if (bitwAnd(flags, 1L)) writeBin(as.raw(r$tr), con)
+    if (bitwAnd(flags, 2L)) writeBin(as.integer(r$via), con, size = 4L, endian = "little")
+  }
+  rawConnectionValue(con)
+}
+
+test_that("matrix streams decode with codes, unreachable cells and ids", {
+  raw <- stream_bytes(3L, 29927820, list(
+    list(origin = 1L, tt = c(5, 255, 0), tr = c(254, 255, 2), via = c(-1L, -1L, 7L)),
+    list(origin = 0L, tt = c(12, 30, 255), tr = c(0, 253, 255), via = c(4L, 9L, -1L))))
+  m <- rmotis:::.acc_decode_matrix(raw, c("a", "b"), c("x", "y", "z"), FALSE)
+  expect_equal(nrow(m), 4L)
+  expect_equal(m$from_id, c("b", "b", "a", "a"))
+  expect_equal(m$to_id, c("x", "z", "x", "y"))
+  expect_equal(m$travel_time, c(5L, 0L, 12L, 30L))
+  expect_equal(m$mode, c("walk", "transit", "transit", "walk_via_stop"))
+  expect_equal(m$transfers, c(NA, 2L, 0L, NA))
+  expect_equal(m$egress_stop, c(NA, 7L, 4L, 9L))
+  expect_equal(as.numeric(m$departure[1]), 29927820 * 60)
+  all <- rmotis:::.acc_decode_matrix(raw, c("a", "b"), c("x", "y", "z"), TRUE)
+  expect_equal(nrow(all), 6L)
+  expect_equal(sum(is.na(all$travel_time)), 2L)
+  expect_true(is.character(all$mode))
+})
+
+test_that("a matrix with only unreachable cells keeps the column types", {
+  raw <- stream_bytes(2L, 29927820, list(list(origin = 0L, tt = c(255, 255), tr = c(255, 255),
+                                              via = c(-1L, -1L))))
+  m <- rmotis:::.acc_decode_matrix(raw, "a", c("x", "y"), TRUE)
+  expect_true(is.character(m$mode))
+  expect_true(all(is.na(m$travel_time)))
+})
+
+test_that("truncated matrix responses are rejected", {
+  raw <- stream_bytes(3L, 29927820, list(list(origin = 0L, tt = c(1, 2, 3), tr = c(0, 0, 0),
+                                              via = c(1L, 2L, 3L))))
+  expect_error(rmotis:::.acc_decode_matrix(raw[-length(raw)], "a", c("x", "y", "z"), FALSE))
+})
+
+test_that("times keep the time of day", {
+  expect_equal(rmotis:::.acc_time("2026-11-26T06:00:00Z"), "2026-11-26T06:00:00Z")
+  expect_equal(rmotis:::.acc_time("2026-11-26T08:00:00+02:00"), "2026-11-26T08:00:00+02:00")
+  expect_equal(rmotis:::.acc_time(as.POSIXct("2026-11-26 06:00:00", tz = "UTC")),
+               "2026-11-26T06:00:00Z")
+  expect_error(rmotis:::.acc_time("2026-11-26"))
+  expect_error(rmotis:::.acc_time("2026-11-26 06:00"))
+})
+
+test_that("opportunities are validated", {
+  o <- rmotis:::.acc_opportunities(list(pop = c(1, 2, 3)), 3L)
+  expect_equal(o[[1]]$name, "pop")
+  expect_equal(as.numeric(o[[1]]$values), c(1, 2, 3))
+  expect_equal(rmotis:::.acc_opportunities(c(4, 5), 2L)[[1]]$name, "opportunities")
+  expect_error(rmotis:::.acc_opportunities(list(pop = 1:2), 3L))
+  expect_error(rmotis:::.acc_opportunities(list(1, 2, 3), 3L))
+})
+
+test_that("missing origins are rejected", {
+  raw <- stream_bytes(1L, 29927820, list(list(origin = 0L, tt = 1, tr = 0, via = 1L)))
+  expect_error(rmotis:::.acc_decode_matrix(raw, c("a", "b"), "x", FALSE), "fewer origins")
+})
