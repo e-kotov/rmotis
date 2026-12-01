@@ -159,6 +159,8 @@ print.motis_destination_set <- function(x, ...) {
 .acc_decode_matrix <- function(raw, origin_ids, dest_ids, keep_unreachable) {
   con <- rawConnection(raw, "rb")
   on.exit(close(con))
+  # The 56-byte header: magic, six u32, u16 cap, u8 flags, u8 target, 20 reserved.
+  if (length(raw) < 56L) stop("Truncated matrix response.", call. = FALSE)
   magic <- rawToChar(readBin(con, "raw", 8L))
   if (magic != "VRTTMATX") stop("Unexpected matrix response.", call. = FALSE)
   h <- readBin(con, "integer", 6L, size = 4L, endian = "little")
@@ -168,6 +170,7 @@ print.motis_destination_set <- function(x, ...) {
   flags <- readBin(con, "integer", 1L, size = 1L, signed = FALSE)
   readBin(con, "raw", 21L)  # target, reserved
   dep_words <- readBin(con, "integer", 2L * n_deps, size = 4L, endian = "little")
+  if (length(dep_words) != 2L * n_deps) stop("Truncated matrix response.", call. = FALSE)
   lo <- dep_words[c(TRUE, FALSE)]
   lo <- ifelse(lo < 0, lo + 2^32, lo)
   deps <- lo + dep_words[c(FALSE, TRUE)] * 2^32
@@ -203,6 +206,7 @@ print.motis_destination_set <- function(x, ...) {
     if (with_tr) {
       code <- tr[keep]
       df$transfers <- ifelse(code <= 14L, code, NA_integer_)
+      storage.mode(df$transfers) <- "integer"  # also with no cells kept
       mode <- rep("transit", length(code))
       mode[code == 254L] <- "walk"
       mode[code == 253L] <- "walk_via_stop"
@@ -228,12 +232,14 @@ print.motis_destination_set <- function(x, ...) {
 .acc_decode_percentiles <- function(raw, origin_ids, dest_ids, keep_unreachable) {
   con <- rawConnection(raw, "rb")
   on.exit(close(con))
+  if (length(raw) < 24L) stop("Truncated percentile response.", call. = FALSE)
   if (rawToChar(readBin(con, "raw", 8L)) != "VRR5TTM1") {
     stop("Unexpected percentile response.", call. = FALSE)
   }
   h <- readBin(con, "integer", 4L, size = 4L, endian = "little")
   n_dests <- h[2]; n_p <- h[3]
   pct <- readBin(con, "double", n_p, size = 8L, endian = "little")
+  if (length(pct) != n_p) stop("Truncated percentile response.", call. = FALSE)
   out <- vector("list", length(origin_ids))
   for (k in seq_along(origin_ids)) {
     o <- readBin(con, "integer", 1L, size = 4L, endian = "little")
@@ -255,6 +261,25 @@ print.motis_destination_set <- function(x, ...) {
     stop("Percentile response does not match the request.", call. = FALSE)
   }
   dplyr::bind_rows(out)
+}
+
+# Origins per request: as given, else 50; journeys at most 200,000 pairs (the
+# server's default max_journeys) per request.
+.acc_batch_size <- function(batch_size, product, n_dests) {
+  if (!is.null(batch_size)) return(batch_size)
+  if (product != "journeys") return(50L)
+  max(1L, min(50L, as.integer(200000 %/% max(1L, n_dests))))
+}
+
+# Accessibility rows of one response; the same columns and types with no rows.
+.acc_parse_accessibility <- function(rows, origin_ids) {
+  col <- function(key, cast) cast(if (length(rows) == 0L) NULL else rows[[key]])
+  data.frame(from_id = origin_ids[col("origin", as.integer) + 1L],
+             opportunity = col("opportunity", as.character),
+             percentile = col("percentile", as.integer),
+             cutoff = col("cutoff", as.integer),
+             accessibility = col("accessibility", as.numeric),
+             stringsAsFactors = FALSE)
 }
 
 .acc_parse_journeys <- function(value, origin_ids, dest_ids) {
@@ -282,7 +307,7 @@ print.motis_destination_set <- function(x, ...) {
     departure = to_time(jnum("departure")),
     travel_time = as.integer(jnum("travelTime")),
     transfers = as.integer(jnum("transfers")),
-    leg = unlist(lapply(n_legs, seq_len), use.names = FALSE),
+    leg = as.integer(unlist(lapply(n_legs, seq_len), use.names = FALSE)),
     type = type,
     from_stop_id = lchr(function(l) (l$from %||% l$at)$id),
     to_stop_id = lchr(function(l) if (identical(l$type, "egress")) NULL else (l$to %||% l$at)$id),
@@ -366,7 +391,10 @@ print.motis_destination_set <- function(x, ...) {
 #' @param with_transfers,with_egress_stop Matrix extras.
 #' @param keep_unreachable Keep unreachable pairs as `NA` rows.
 #' @param origin_id_col Column with origin ids.
-#' @param batch_size Origins per request.
+#' @param batch_size Origins per request. The default (`NULL`) is 50, and for
+#'   `"journeys"` at most `200000 / number of destinations` (at least 1), so
+#'   that a request stays within the server's default `max_journeys` limit of
+#'   200,000 origin-destination pairs. An explicit value is used as given.
 #' @param max_active Concurrent requests.
 #' @param progress Show a progress bar.
 #' @param .server Server URL (defaults to the set's server).
@@ -400,7 +428,7 @@ motis_accessibility <- function(origins,
                                 with_egress_stop = FALSE,
                                 keep_unreachable = FALSE,
                                 origin_id_col = "id",
-                                batch_size = 50L,
+                                batch_size = NULL,
                                 max_active = 4L,
                                 progress = FALSE,
                                 .server = NULL,
@@ -425,6 +453,7 @@ motis_accessibility <- function(origins,
   }
   o <- .acc_points(origins, origin_id_col)
   n <- length(o$lat)
+  batch_size <- .acc_batch_size(batch_size, product, length(set$lat))
   batches <- if (download) list(seq_len(n)) else split(seq_len(n), ceiling(seq_len(n) / batch_size))
   format <- if (download || product %in% c("matrix", "percentiles")) "binary" else "json"
   base <- list(time = .acc_time(time),
@@ -499,14 +528,8 @@ motis_accessibility <- function(origins,
       percentiles = .acc_decode_percentiles(httr2::resp_body_raw(r), ids,
                                             set$ids, keep_unreachable),
       accessibility = {
-        v <- RcppSimdJson::fparse(httr2::resp_body_string(r))
-        rows <- v$rows
-        data.frame(from_id = ids[rows$origin + 1L],
-                   opportunity = rows$opportunity,
-                   percentile = rows$percentile,
-                   cutoff = rows$cutoff,
-                   accessibility = rows$accessibility,
-                   stringsAsFactors = FALSE)
+        .acc_parse_accessibility(
+          RcppSimdJson::fparse(httr2::resp_body_string(r))$rows, ids)
       },
       journeys = .acc_parse_journeys(
         RcppSimdJson::fparse(httr2::resp_body_string(r), max_simplify_lvl = "list"),

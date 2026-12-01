@@ -27,7 +27,7 @@ motis_accessibility(
   with_egress_stop = FALSE,
   keep_unreachable = FALSE,
   origin_id_col = "id",
-  batch_size = 50L,
+  batch_size = NULL,
   max_active = 4L,
   progress = FALSE,
   .server = NULL,
@@ -84,7 +84,10 @@ destination).}
 
 \item{origin_id_col}{Column with origin ids.}
 
-\item{batch_size}{Origins per request.}
+\item{batch_size}{Origins per request. The default (\code{NULL}) is 50, and for
+\code{"journeys"} at most \code{200000 / number of destinations} (at least 1), so
+that a request stays within the server's default \code{max_journeys} limit of
+200,000 origin-destination pairs. An explicit value is used as given.}
 
 \item{max_active}{Concurrent requests.}
 

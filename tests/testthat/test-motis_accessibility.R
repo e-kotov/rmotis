@@ -108,3 +108,61 @@ test_that("the shared UTC formatter preserves ISO departure times", {
     c("2026-11-26T06:00:00Z", "2026-11-26T06:00:00Z", "2026-11-26T07:00:00Z"))
   expect_equal(rmotis:::.format_time_utc(as.Date("2026-11-26")), "2026-11-26T00:00:00Z")
 })
+
+test_that("an empty journey response has the full column set and types", {
+  stop <- function(i) list(index = i, id = paste0("s", i), name = "n")
+  full <- rmotis:::.acc_parse_journeys(list(journeys = list(
+    list(origin = 0, destination = 0, departure = 1, travelTime = 5, transfers = 0,
+         legs = list(list(type = "access", to = stop(1), arrival = 2, minutes = 1),
+                     list(type = "egress", from = stop(1), minutes = 4))))), "a", "b")
+  empty <- rmotis:::.acc_parse_journeys(list(journeys = list()), "a", "b")
+  expect_equal(nrow(empty), 0L)
+  expect_equal(ncol(empty), 14L)
+  expect_identical(names(empty), names(full))
+  expect_identical(lapply(empty, class), lapply(full, class))
+  expect_identical(class(empty$leg), "integer")
+})
+
+test_that("accessibility rows keep their columns and types without rows", {
+  rows <- data.frame(origin = c(0L, 1L), opportunity = c("pop", "pop"), percentile = 50L,
+                     cutoff = 30L, accessibility = c(1.5, 0))
+  full <- rmotis:::.acc_parse_accessibility(rows, c("a", "b"))
+  empty <- rmotis:::.acc_parse_accessibility(list(), c("a", "b"))
+  expect_equal(full$from_id, c("a", "b"))
+  expect_equal(nrow(empty), 0L)
+  expect_identical(names(empty), names(full))
+  expect_identical(lapply(empty, class), lapply(full, class))
+})
+
+test_that("short matrix and percentile headers are reported as truncated", {
+  raw <- stream_bytes(2L, 29927820, list(list(origin = 0L, tt = c(1, 2), tr = c(0, 0),
+                                              via = c(1L, 2L))))
+  for (n in c(8L, 20L, 31L, 55L, 60L)) {
+    expect_error(rmotis:::.acc_decode_matrix(raw[seq_len(n)], "a", c("x", "y"), FALSE),
+                 "Truncated matrix response", info = n)
+  }
+  ttm <- c(charToRaw("VRR5TTM1"), writeBin(c(1L, 2L, 1L, 1L), raw(), size = 4L, endian = "little"),
+           writeBin(50, raw(), size = 8L, endian = "little"))
+  for (n in c(8L, 20L, 30L)) {
+    expect_error(rmotis:::.acc_decode_percentiles(ttm[seq_len(n)], "a", c("x", "y"), FALSE),
+                 "Truncated percentile response", info = n)
+  }
+})
+
+test_that("transfers stay integer when no cell is kept", {
+  raw <- stream_bytes(2L, 29927820, list(list(origin = 0L, tt = c(255, 255), tr = c(255, 255),
+                                              via = c(-1L, -1L))))
+  m <- rmotis:::.acc_decode_matrix(raw, "a", c("x", "y"), FALSE)
+  expect_equal(nrow(m), 0L)
+  expect_identical(class(m$transfers), "integer")
+  expect_identical(class(m$travel_time), "integer")
+})
+
+test_that("journey batches stay within the server's default pair limit", {
+  expect_equal(rmotis:::.acc_batch_size(NULL, "journeys", 16630L), 12L)
+  expect_equal(rmotis:::.acc_batch_size(NULL, "journeys", 1000L), 50L)
+  expect_equal(rmotis:::.acc_batch_size(NULL, "journeys", 500000L), 1L)
+  expect_equal(rmotis:::.acc_batch_size(NULL, "matrix", 500000L), 50L)
+  expect_equal(rmotis:::.acc_batch_size(7L, "journeys", 500000L), 7L)
+  expect_true(12L * 16630L <= 200000L)
+})
