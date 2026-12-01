@@ -303,6 +303,35 @@ print.motis_destination_set <- function(x, ...) {
   df
 }
 
+# Fetch one complete journey file. Keep a previous output until the server has
+# returned a complete file and its size agrees with the binary end record.
+.acc_download_journeys <- function(request, reprepare, path) {
+  path <- path.expand(path)
+  temp <- tempfile(pattern = ".motis-journeys-", tmpdir = dirname(path))
+  on.exit(unlink(temp), add = TRUE)
+  fetch <- function() httr2::req_perform(request(), path = temp)
+  response <- fetch()
+  if (httr2::resp_status(response) == 404L) {
+    reprepare()
+    response <- fetch()
+  }
+  .acc_stop_for_status(response, "journey download")
+  size <- file.size(temp)
+  if (is.na(size) || size < 33) stop("Incomplete MOTIS journey file.", call. = FALSE)
+  con <- file(temp, "rb")
+  valid <- tryCatch({
+    header <- readBin(con, "raw", 16L)
+    seek(con, where = size - 17, origin = "start")
+    end <- readBin(con, "raw", 17L)
+    identical(header, c(charToRaw("VRJOURNY"), as.raw(c(1L, rep(0L, 7L))))) &&
+      identical(end[1L], charToRaw("Z")) &&
+      sum(as.numeric(end[10:17]) * 256^(0:7)) == size - 33
+  }, finally = close(con))
+  if (!valid) stop("Invalid MOTIS journey file.", call. = FALSE)
+  if (!file.rename(temp, path)) stop("Could not save the journey file.", call. = FALSE)
+  invisible(path)
+}
+
 #' Many-origin accessibility, travel times and journeys with MOTIS
 #'
 #' Computes, for every origin, the fastest public transport or walking trip to
@@ -347,7 +376,11 @@ print.motis_destination_set <- function(x, ...) {
 #' @param max_active Concurrent requests.
 #' @param progress Show a progress bar.
 #' @param .server Server URL (defaults to the set's server).
-#' @return A data frame.
+#' @param journey_file Optional file path for the journeys product. Write one
+#'   lossless binary file in a single request. The server's per-request limits
+#'   apply. Origin and destination indices follow the input order, starting at
+#'   zero. Decode it with `motis-accessibility journeys-decode`.
+#' @return A data frame, or the file path invisibly when `journey_file` is set.
 #' @export
 motis_accessibility <- function(origins,
                                 destinations,
@@ -373,8 +406,14 @@ motis_accessibility <- function(origins,
                                 batch_size = 50L,
                                 max_active = 4L,
                                 progress = FALSE,
-                                .server = NULL) {
+                                .server = NULL,
+                                journey_file = NULL) {
   product <- match.arg(product)
+  download <- !is.null(journey_file)
+  if (download && (product != "journeys" || !is.character(journey_file) ||
+                   length(journey_file) != 1L || is.na(journey_file) || !nzchar(journey_file))) {
+    stop("journey_file requires the journeys product and one file path.", call. = FALSE)
+  }
   egress_rounds <- match.arg(egress_rounds)
   set <- destinations
   if (!inherits(set, "motis_destination_set")) {
@@ -384,8 +423,8 @@ motis_accessibility <- function(origins,
   }
   o <- .acc_points(origins, origin_id_col)
   n <- length(o$lat)
-  batches <- split(seq_len(n), ceiling(seq_len(n) / batch_size))
-  format <- if (product %in% c("matrix", "percentiles")) "binary" else "json"
+  batches <- if (download) list(seq_len(n)) else split(seq_len(n), ceiling(seq_len(n) / batch_size))
+  format <- if (download || product %in% c("matrix", "percentiles")) "binary" else "json"
   base <- list(time = .acc_time(time),
                departures = as.integer(departures),
                departureStep = as.integer(departure_step),
@@ -420,6 +459,12 @@ motis_accessibility <- function(origins,
                            lon = I(o$lon[b])))
       .acc_request(set$server, "/api/experimental/accessibility", body)
     })
+  }
+  if (download) {
+    return(.acc_download_journeys(
+      function() make_reqs(1L)[[1L]],
+      function() { set <<- .acc_prepare(set) },
+      journey_file))
   }
   perform <- function(idx) {
     httr2::req_perform_parallel(make_reqs(idx), on_error = "continue",

@@ -30,7 +30,8 @@ motis_accessibility(
   batch_size = 50L,
   max_active = 4L,
   progress = FALSE,
-  .server = NULL
+  .server = NULL,
+  journey_file = NULL
 )
 
 motis_travel_time_matrix(origins, destinations, time = Sys.time(), ...)
@@ -90,10 +91,15 @@ destination).}
 
 \item{.server}{Server URL (defaults to the set's server).}
 
+\item{journey_file}{Optional file path for the journeys product. Write one
+lossless binary file in a single request. The server's per-request limits
+apply. Origin and destination indices follow the input order, starting at
+zero. Decode it with \code{motis-accessibility journeys-decode}.}
+
 \item{...}{Passed to \code{motis_accessibility()}.}
 }
 \value{
-A data frame.
+A data frame, or the file path invisibly when \code{journey_file} is set.
 }
 \description{
 Computes, for every origin, the fastest public transport or walking trip to
