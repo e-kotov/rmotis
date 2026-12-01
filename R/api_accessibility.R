@@ -300,7 +300,10 @@ print.motis_destination_set <- function(x, ...) {
   path <- path.expand(path)
   temp <- tempfile(pattern = ".motis-journeys-", tmpdir = dirname(path))
   on.exit(unlink(temp), add = TRUE)
-  fetch <- function() httr2::req_perform(request(), path = temp)
+  fetch <- function() {
+    req <- httr2::req_error(request(), is_error = function(resp) FALSE)
+    httr2::req_perform(req, path = temp)
+  }
   response <- fetch()
   if (httr2::resp_status(response) == 404L) {
     reprepare()
