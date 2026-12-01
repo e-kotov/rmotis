@@ -155,7 +155,10 @@ multiple requests to avoid memory or timeout issues.}
 }
 \value{
 Depending on the \code{output} parameter and \code{output_path}, a \code{data.frame},
-a list, or the \code{output_path} invisibly.
+a list, or the \code{output_path} invisibly. The data frame contains the shortest
+duration in seconds across direct and transit routes for each destination.
+An unreachable destination has \code{NA} duration. When routes tie, a direct
+route takes precedence. Any distance comes from the selected route.
 }
 \description{
 This function computes travel time and distance from origin(s) to

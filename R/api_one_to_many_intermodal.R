@@ -56,7 +56,10 @@
 #' @inheritDotParams motis.client::mc_oneToManyIntermodalPost -one -many -time -arriveBy -maxTravelTime -maxMatchingDistance -.endpoint
 #'
 #' @return Depending on the `output` parameter and `output_path`, a `data.frame`, 
-#'   a list, or the `output_path` invisibly.
+#'   a list, or the `output_path` invisibly. The data frame contains the shortest
+#'   duration in seconds across direct and transit routes for each destination.
+#'   An unreachable destination has `NA` duration. When routes tie, a direct
+#'   route takes precedence. Any distance comes from the selected route.
 #' @export
 motis_one_to_many_intermodal <- function(
   one,
