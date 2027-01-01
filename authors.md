@@ -13,14 +13,14 @@
 Source:
 [`DESCRIPTION`](https://github.com/e-kotov/rmotis/blob/main/DESCRIPTION)
 
-Kotov E, Boyko D (2026). *rmotis: Client for Modular Open Transportation
+Kotov E, Boyko D (2027). *rmotis: Client for Modular Open Transportation
 Information System*. R package version 0.0.0.9000,
 <https://github.com/e-kotov/rmotis>.
 
     @Manual{,
       title = {rmotis: Client for Modular Open Transportation Information System},
       author = {Egor Kotov and Dmitry Boyko},
-      year = {2026},
+      year = {2027},
       note = {R package version 0.0.0.9000},
       url = {https://github.com/e-kotov/rmotis},
     }

@@ -19,6 +19,7 @@ You can install the development version of rmotis from
 [GitHub](https://github.com/) with:
 
 ``` r
+
 # install.packages("pak")
 pak::pak("e-kotov/rmotis")
 ```
